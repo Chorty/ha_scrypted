@@ -1,49 +1,69 @@
 """The Scrypted integration."""
 
 import asyncio
-import logging
 from collections.abc import Iterable
-from functools import lru_cache
 from ipaddress import ip_address
-import os
+import json
+import logging
+from pathlib import Path
+import secrets
+import time
 from typing import Any
 from urllib.parse import quote
+
 import aiohttp
 from aiohttp import ClientTimeout, hdrs, web
-from aiohttp.web_exceptions import HTTPBadGateway, HTTPBadRequest
-from homeassistant.components.http import HomeAssistantView
-from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from aiohttp.web_exceptions import (
+    HTTPBadGateway,
+    HTTPBadRequest,
+    HTTPNotFound,
+)
 from multidict import CIMultiDict
 from yarl import URL
 
+from homeassistant.components.http import (
+    KEY_AUTHENTICATED,
+    KEY_HASS_USER,
+    HomeAssistantView,
+)
+from homeassistant.components.http.auth import SIGN_QUERY_PARAM
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import HomeAssistant
+
 from .const import (
-    DATA_ENTRY_RUNTIME,
-    DATA_TOKEN_LOOKUP,
+    CARDS_JS_FILENAME,
+    CONF_SCRYPTED_NVR,
+    DEFAULT_SCRYPTED_PORT,
     DOMAIN,
-    ScryptedRuntimeData,
+    ENTRYPOINT_HTML_FILENAME,
+    ENTRYPOINT_JS_FILENAME,
+    LIT_CORE_FILENAME,
+    SESSION_COOKIE,
+    SESSION_COOKIE_PATH,
+    SESSION_JS_FILENAME,
+    SESSION_TTL_SECONDS,
+    SESSION_URL,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+PUBLIC_FILENAMES = (
+    LIT_CORE_FILENAME,
+    ENTRYPOINT_JS_FILENAME,
+    SESSION_JS_FILENAME,
+    CARDS_JS_FILENAME,
+)
 
 
 async def retrieve_token(data: dict[str, Any], session: aiohttp.ClientSession) -> str:
     """Retrieve token from Scrypted server."""
     username = data[CONF_USERNAME]
     password = data.get(CONF_PASSWORD, "")
-    host = data[CONF_HOST]
-    ipport = host.split(":")
-    if len(ipport) > 2:
-        raise Exception("invalid Scrypted host")
-    ip = ipport[0]
-    if len(ipport) == 2:
-        port = ipport[1]
-    else:
-        port = "10443"
-
     resp = await session.get(
-        f"https://{ip}:{port}/login",
-        headers={"authorization": aiohttp.BasicAuth(username, password).encode()},
+        f"{_entry_base_url(data[CONF_HOST])}/login",
+        # UTF-8, which is how scrypted decodes Basic credentials.
+        headers={"authorization": aiohttp.encode_basic_auth(username, password)},
         json={"username": username},
         raise_for_status=True,
         verify_ssl=False,
@@ -55,46 +75,161 @@ async def retrieve_token(data: dict[str, Any], session: aiohttp.ClientSession) -
     return resp_json["token"]
 
 
+class ScryptedSessions:
+    """Short-lived browser sessions for the proxy, one per Home Assistant login.
+
+    The panel iframe, the NVR cards and media thumbnails are loaded by the
+    browser itself, which can't attach Home Assistant's bearer token. Rather
+    than putting a credential in their URLs, an authenticated call to
+    ScryptedSessionView sets an HttpOnly cookie holding one of these random
+    IDs, which the proxy accepts in place of Home Assistant auth.
+    """
+
+    def __init__(self) -> None:
+        """Initialize an empty session store."""
+        # session id -> (Home Assistant user id, expiry on the monotonic clock)
+        self._sessions: dict[str, tuple[str, float]] = {}
+
+    def _prune(self, now: float) -> None:
+        for session_id in [s for s, (_, exp) in self._sessions.items() if exp <= now]:
+            del self._sessions[session_id]
+
+    def issue(self, user_id: str, current: str | None) -> str:
+        """Extend the user's current session, or start a new one."""
+        now = time.monotonic()
+        self._prune(now)
+        if current is None or self._sessions.get(current, ("", 0.0))[0] != user_id:
+            current = secrets.token_urlsafe(32)
+        self._sessions[current] = (user_id, now + SESSION_TTL_SECONDS)
+        return current
+
+    def is_valid(self, session_id: str | None) -> bool:
+        """Return whether a session exists and has not expired."""
+        if session_id is None or (session := self._sessions.get(session_id)) is None:
+            return False
+        if session[1] <= time.monotonic():
+            del self._sessions[session_id]
+            return False
+        return True
+
+
+class ScryptedSessionView(HomeAssistantView):
+    """Issue the cookie that lets this browser use the proxy."""
+
+    name = "api:scrypted_session"
+    url = SESSION_URL
+    requires_auth = True
+
+    def __init__(self, sessions: ScryptedSessions) -> None:
+        """Initialize the view."""
+        self._sessions = sessions
+
+    async def post(self, request: web.Request) -> web.Response:
+        """Start or extend the caller's session."""
+        session_id = self._sessions.issue(
+            request[KEY_HASS_USER].id, request.cookies.get(SESSION_COOKIE)
+        )
+        response = web.json_response({"expires_in": SESSION_TTL_SECONDS})
+        response.set_cookie(
+            SESSION_COOKIE,
+            session_id,
+            max_age=SESSION_TTL_SECONDS,
+            path=SESSION_COOKIE_PATH,
+            secure=request.secure,
+            httponly=True,
+            samesite="Strict",
+        )
+        return response
+
+
+def _entry_base_url(host: str) -> str:
+    """Return the Scrypted server's base URL for a configured host."""
+    ipport = host.split(":")
+    if len(ipport) > 2:
+        raise Exception("invalid Scrypted host")
+    ip = ipport[0]
+    port = ipport[1] if len(ipport) == 2 else DEFAULT_SCRYPTED_PORT
+    return f"https://{ip}:{port}"
+
+
+def proxy_entry_id(entry_id: str) -> str:
+    """Return an entry ID as it appears in browser-facing proxy URLs.
+
+    Home Assistant generates config entry IDs as uppercase ULIDs, but the
+    side panel is registered under a lowercase path and the Scrypted NVR UI
+    derives that panel path from the proxy URL it was loaded from. Lowercasing
+    the ID everywhere keeps the two in agreement.
+    """
+    return entry_id.lower()
+
+
 class ScryptedView(HomeAssistantView):
-    """Hass.io view to handle base part."""
+    """Proxy a config entry's Scrypted server for the panel, cards and media.
+
+    Keyed by config entry ID. The Scrypted token never leaves Home Assistant:
+    it is only added to the upstream request. Callers need Home Assistant auth
+    (a bearer token or a signed path) or a session cookie from
+    ScryptedSessionView. requires_auth is off only so the cookie can count.
+    """
 
     name = "api:scrypted"
-    url = "/api/scrypted/{token}/{path:.*}"
+    url = "/api/scrypted/{entry_id}/{path:.*}"
     requires_auth = False
 
-    def __init__(self, hass: HomeAssistant, session: aiohttp.ClientSession) -> None:
-        """Initialize a Hass.io ingress view."""
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        session: aiohttp.ClientSession,
+        sessions: ScryptedSessions,
+    ) -> None:
+        """Initialize the proxy view."""
         self.hass = hass
         self._session = session
-        self.lit_core = asyncio.Future[str]()
-        self.entrypoint_js = asyncio.Future[str]()
+        self._sessions = sessions
+        # Served without auth: Home Assistant loads these modules before any
+        # session exists. Nothing in them is entry-specific or secret.
+        self._public_files: dict[str, asyncio.Future[str]] = {
+            filename: asyncio.Future[str]() for filename in PUBLIC_FILENAMES
+        }
         self.entrypoint_html = asyncio.Future[str]()
-        hass.async_add_executor_job(lambda: self.load_files(session.loop))
+        loop = asyncio.get_running_loop()
+        hass.async_add_executor_job(lambda: self.load_files(loop))
 
     def load_files(self, loop: asyncio.AbstractEventLoop):
-        lit_core = str(open(os.path.join(os.path.dirname(__file__), "lit-core.min.js")).read())
-        entrypoint_js = str(open(os.path.join(os.path.dirname(__file__), "entrypoint.js")).read())
-        entrypoint_html = str(open(os.path.join(os.path.dirname(__file__), "entrypoint.html")).read())
-        loop.call_soon_threadsafe(lambda: self.lit_core.set_result(lit_core))
-        loop.call_soon_threadsafe(lambda: self.entrypoint_js.set_result(entrypoint_js))
-        loop.call_soon_threadsafe(lambda: self.entrypoint_html.set_result(entrypoint_html))
+        """Load static files from disk and set futures with results."""
+        base_dir = Path(__file__).parent
+        files = {
+            **self._public_files,
+            ENTRYPOINT_HTML_FILENAME: self.entrypoint_html,
+        }
+        for filename, future in files.items():
+            text = (base_dir / filename).read_text(encoding="utf-8")
+            loop.call_soon_threadsafe(future.set_result, text)
 
-    @lru_cache
-    def _create_url(self, token: str, path: str) -> str:
+    def _is_authorized(self, request: web.Request) -> bool:
+        """Return whether the caller is a Home Assistant user."""
+        return bool(request.get(KEY_AUTHENTICATED)) or self._sessions.is_valid(
+            request.cookies.get(SESSION_COOKIE)
+        )
+
+    def _get_entry(self, entry_id: str) -> ConfigEntry:
+        """Return a set-up entry, or 404 without echoing the ID into logs.
+
+        Browser-facing URLs use the lowercase form from proxy_entry_id while
+        the configured entries use Home Assistant's generated ID, so compare
+        case-insensitively.
+        """
+        wanted = proxy_entry_id(entry_id)
+        for configured_id, entry in self.hass.data.get(DOMAIN, {}).items():
+            if proxy_entry_id(configured_id) == wanted:
+                return entry
+        raise HTTPNotFound()
+
+    @staticmethod
+    def _create_url(entry: ConfigEntry, path: str) -> str:
         """Create URL to service."""
-        runtime = self._get_runtime_data(token)
-        host = runtime.host
-        ipport = host.split(":")
-        if len(ipport) > 2:
-            raise Exception("invalid Scrypted host")
-        ip = ipport[0]
-        if len(ipport) == 2:
-            port = ipport[1]
-        else:
-            port = "10443"
-
         base_path = "/"
-        url = f"https://{ip}:{port}/{quote(path)}"
+        url = f"{_entry_base_url(entry.data[CONF_HOST])}/{quote(path)}"
 
         try:
             if not URL(url).path.startswith(base_path):
@@ -105,52 +240,54 @@ class ScryptedView(HomeAssistantView):
         return url
 
     async def _handle(
-        self, request: web.Request, token: str, path: str
+        self, request: web.Request, entry_id: str, path: str
     ) -> web.Response | web.StreamResponse | web.WebSocketResponse:
         """Route data to Hass.io ingress service."""
         try:
-            if path == "lit-core.min.js":
-                response = web.Response(
-                    body=await self.lit_core,
+            if (public_file := self._public_files.get(path)) is not None:
+                return web.Response(
+                    body=(await public_file).replace("__DOMAIN__", DOMAIN),
                     headers={
                         "Content-Type": "text/javascript",
                         "Cache-Control": "no-store, max-age=0",
                     },
                 )
-                return response
 
-            if path == "entrypoint.js":
-                body = (await self.entrypoint_js).replace("__DOMAIN__", DOMAIN).replace("__TOKEN__", token)
-                response = web.Response(
-                    body=body,
-                    headers={
-                        "Content-Type": "text/javascript",
-                        "Cache-Control": "no-store, max-age=0",
-                    },
+            # Returned, never raised: Home Assistant's ban middleware counts a
+            # raised 401 as a failed login and bans the caller after a few,
+            # and a page whose session lapsed (a laptop waking, a phone in a
+            # pocket) sends several of these from the user's own device.
+            if not self._is_authorized(request):
+                return web.Response(status=401, text="401: Unauthorized")
+            entry = self._get_entry(entry_id)
+
+            if path == ENTRYPOINT_HTML_FILENAME:
+                nvr = entry.options.get(
+                    CONF_SCRYPTED_NVR, entry.data.get(CONF_SCRYPTED_NVR, False)
                 )
-                return response
-
-            if path == "entrypoint.html":
-                body = (await self.entrypoint_html).replace("__DOMAIN__", DOMAIN).replace("__TOKEN__", token)
-                runtime = self._get_runtime_data(token)
-                if runtime.use_nvr_sidebar:
-                    body = body.replace("core", "nvr")
-
-                response = web.Response(
+                body = (
+                    (await self.entrypoint_html)
+                    .replace("__DOMAIN__", DOMAIN)
+                    # The registered ID, never the request's: it lands in a
+                    # script. Lowercased like every proxy URL it is compared
+                    # against.
+                    .replace("__ENTRY_ID__", proxy_entry_id(entry.entry_id))
+                    .replace("__UI__", "nvr" if nvr else "core")
+                )
+                return web.Response(
                     body=body,
                     headers={
                         "Content-Type": "text/html",
                         "Cache-Control": "no-store, max-age=0",
                     },
                 )
-                return response
 
             # Websocket
             if _is_websocket(request):
-                return await self._handle_websocket(request, token, path)
+                return await self._handle_websocket(request, entry, path)
 
             # Request
-            return await self._handle_request(request, token, path)
+            return await self._handle_request(request, entry, path)
 
         except aiohttp.ClientError as err:
             _LOGGER.debug("Ingress error with %s: %s", path, err)
@@ -165,7 +302,7 @@ class ScryptedView(HomeAssistantView):
     # options = _handle
 
     async def _handle_websocket(
-        self, request: web.Request, token: str, path: str
+        self, request: web.Request, entry: ConfigEntry, path: str
     ) -> web.WebSocketResponse:
         """Ingress route for websocket."""
         req_protocols: Iterable[str]
@@ -178,18 +315,21 @@ class ScryptedView(HomeAssistantView):
             req_protocols = ()
 
         ws_server = web.WebSocketResponse(
-            protocols=req_protocols, autoclose=False, autoping=False, max_msg_size=4194304 * 4
+            protocols=req_protocols,
+            autoclose=False,
+            autoping=False,
+            max_msg_size=4194304 * 4,
         )
         await ws_server.prepare(request)
 
         # Preparing
-        url = self._create_url(token, path)
+        url = self._create_url(entry, path)
         source_header = _init_header(request)
-        source_header["Authorization"] = f"Bearer {token}"
+        source_header[hdrs.AUTHORIZATION] = f"Bearer {entry.runtime_data.token}"
 
         # Support GET query
-        if request.query_string:
-            url = f"{url}?{request.query_string}"
+        if query := _upstream_query(request):
+            url = str(URL(url).with_query(query))
 
         # Start proxy
         async with self._session.ws_connect(
@@ -199,7 +339,7 @@ class ScryptedView(HomeAssistantView):
             protocols=req_protocols,
             autoclose=False,
             autoping=False,
-            max_msg_size=4194304 * 4
+            max_msg_size=4194304 * 4,
         ) as ws_client:
             # Proxy requests
             await asyncio.wait(
@@ -213,45 +353,33 @@ class ScryptedView(HomeAssistantView):
         return ws_server
 
     async def _handle_request(
-        self, request: web.Request, token: str, path: str
+        self, request: web.Request, entry: ConfigEntry, path: str
     ) -> web.Response | web.StreamResponse:
         """Ingress route for request."""
-        url = self._create_url(token, path)
+        url = self._create_url(entry, path)
         source_header = _init_header(request)
-        source_header["Authorization"] = f"Bearer {token}"
-
-        def _get_runtime_data(self, token: str) -> ScryptedRuntimeData:
-            """Return runtime data for a token."""
-            domain_data = self.hass.data.get(DOMAIN)
-            if not domain_data:
-                raise HTTPBadGateway()
-
-            token_lookup: dict[str, str] = domain_data.get(DATA_TOKEN_LOOKUP, {})
-            entry_id = token_lookup.get(token)
-            if not entry_id:
-                raise HTTPBadGateway()
-
-            entry_runtime: dict[str, ScryptedRuntimeData] = domain_data.get(
-                DATA_ENTRY_RUNTIME, {}
-            )
-            runtime = entry_runtime.get(entry_id)
-            if not runtime:
-                raise HTTPBadGateway()
-
-            return runtime
+        source_header[hdrs.AUTHORIZATION] = f"Bearer {entry.runtime_data.token}"
 
         async with self._session.request(
             request.method,
             url,
             verify_ssl=False,
             headers=source_header,
-            params=request.query,
+            params=_upstream_query(request),
             allow_redirects=False,
             data=request.content,
             timeout=ClientTimeout(total=None),
             skip_auto_headers={hdrs.CONTENT_TYPE},
         ) as result:
             headers = _response_header(result)
+
+            if _is_login_path(path) and result.content_type == "application/json":
+                return web.Response(
+                    headers=headers,
+                    status=result.status,
+                    content_type=result.content_type,
+                    body=_redact_login_body(await result.read()),
+                )
 
             # Simple request
             if (
@@ -286,6 +414,58 @@ class ScryptedView(HomeAssistantView):
             return response
 
 
+# Scrypted authenticates a signed login cookie ahead of the bearer token this
+# proxy adds, and sets that cookie with path "/". Forwarded as-is, one login in
+# any panel on this Home Assistant origin would override the configured user of
+# every Scrypted entry, including one set up with restricted permissions. The
+# proxy's own session cookie is Home Assistant's business, not Scrypted's.
+UNFORWARDED_COOKIES = frozenset(
+    {"login_user_token", "login_user_token_insecure", SESSION_COOKIE}
+)
+
+
+def _strip_login_cookies(cookie_header: str) -> str:
+    """Drop Scrypted's login cookies and the proxy session, keeping any others."""
+    kept = []
+    for part in cookie_header.split(";"):
+        cookie = part.strip()
+        if cookie and cookie.split("=", 1)[0].strip() not in UNFORWARDED_COOKIES:
+            kept.append(cookie)
+    return "; ".join(kept)
+
+
+def _is_login_path(path: str) -> bool:
+    """Return whether a proxied path is Scrypted's login endpoint.
+
+    Express matches routes case-insensitively and ignores a trailing slash.
+    Empty segments are dropped too, so a doubled slash can't hide it either.
+    """
+    segments = [s for s in URL("http://h/" + quote(path)).path.lower().split("/") if s]
+    return segments == ["login"]
+
+
+def _redact_login_body(body: bytes) -> bytes:
+    """Drop the user's permanent token from a Scrypted login response.
+
+    Scrypted's GET /login returns it to any authenticated caller. Through the
+    proxy that caller is a Home Assistant user, who would keep Scrypted
+    access with it after losing Home Assistant access. The proxied UI never
+    needs it: the proxy authenticates every request itself.
+    """
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return body
+    if isinstance(data, dict) and data.pop("token", None) is not None:
+        return json.dumps(data).encode()
+    return body
+
+
+def _upstream_query(request: web.Request) -> list[tuple[str, str]]:
+    """Return the query to forward, without Home Assistant's path signature."""
+    return [(k, v) for k, v in request.query.items() if k != SIGN_QUERY_PARAM]
+
+
 def _init_header(request: web.Request) -> CIMultiDict | dict[str, str]:
     """Create initial header."""
     headers = {}
@@ -304,6 +484,16 @@ def _init_header(request: web.Request) -> CIMultiDict | dict[str, str]:
             hdrs.HOST,
         ):
             continue
+        # Home Assistant's own credential: the proxy sets Scrypted's below,
+        # and a differently-cased copy would reach Scrypted alongside it.
+        if name.lower() == "authorization":
+            continue
+        # Compared case-insensitively: this must not depend on the parser
+        # having canonicalised the header name.
+        if name.lower() == "cookie":
+            value = _strip_login_cookies(value)
+            if not value:
+                continue
         headers[name] = value
 
     # Set X-Forwarded-For
@@ -338,13 +528,21 @@ def _response_header(response: aiohttp.ClientResponse) -> dict[str, str]:
     """Create response header."""
     headers = {}
 
+    skip_headers = (
+        hdrs.TRANSFER_ENCODING,
+        hdrs.CONTENT_LENGTH,
+        hdrs.CONTENT_TYPE,
+        hdrs.CONTENT_ENCODING,
+        "Access-Control-Allow-Origin",
+        "Access-Control-Allow-Credentials",
+        "Access-Control-Allow-Methods",
+        "Access-Control-Allow-Headers",
+        "Access-Control-Expose-Headers",
+        "Access-Control-Max-Age",
+    )
+
     for name, value in response.headers.items():
-        if name in (
-            hdrs.TRANSFER_ENCODING,
-            hdrs.CONTENT_LENGTH,
-            hdrs.CONTENT_TYPE,
-            hdrs.CONTENT_ENCODING,
-        ):
+        if name in skip_headers:
             continue
         headers[name] = value
 
